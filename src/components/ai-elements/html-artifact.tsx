@@ -1,9 +1,11 @@
 "use client";
 
 import { cn } from "@/lib/utils";
+import JSZip from "jszip";
 import {
   Code2Icon,
   EyeIcon,
+  FolderArchiveIcon,
   Maximize2Icon,
   Minimize2Icon,
   MonitorIcon,
@@ -37,7 +39,7 @@ const VIEWPORT_WIDTHS: Record<Viewport, string> = {
  */
 export const PREVIEW_SANDBOX = "allow-scripts allow-forms allow-modals allow-popups allow-pointer-lock";
 
-const PREVIEW_BRIDGE_SCRIPT = `<script>(function(){document.addEventListener("click",function(e){var link=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(!link)return;var href=(link.getAttribute("href")||"").trim();if(!href||href==="#"){e.preventDefault();window.scrollTo({top:0,behavior:"smooth"});return;}if(href.startsWith("#")){e.preventDefault();var target=document.querySelector(href);if(target)target.scrollIntoView({behavior:"smooth",block:"start"});return;}e.preventDefault();var slug=href.replace(/^https?:\\/\\/[^/]+/,"").replace(/^[\\/#]+/,"").split(/[?#]/)[0];var sec=slug&&(document.getElementById(slug)||document.querySelector("[data-section='"+slug+"']"));if(sec){sec.scrollIntoView({behavior:"smooth",block:"start"});return;}var toast=document.getElementById("__tributary_nav_toast");if(!toast){toast=document.createElement("div");toast.id="__tributary_nav_toast";toast.style.cssText="position:fixed;bottom:14px;right:14px;z-index:9999;padding:8px 14px;border-radius:8px;background:#111827;color:#f9fafb;border:1px solid #374151;font:12px/1.4 sans-serif;box-shadow:0 4px 12px rgba(0,0,0,.3);";document.body.appendChild(toast);}toast.textContent="Preview link: "+href;clearTimeout(window.__tributary_toast_t);window.__tributary_toast_t=setTimeout(function(){toast.remove();},2200);});})();</script>`;
+const PREVIEW_BRIDGE_SCRIPT = `<script>(function(){document.addEventListener("submit",function(e){e.preventDefault();},true);document.addEventListener("click",function(e){var link=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(!link)return;var href=(link.getAttribute("href")||"").trim();if(!href||href==="#"){e.preventDefault();window.scrollTo({top:0,behavior:"smooth"});return;}if(href.startsWith("#")){e.preventDefault();var target=document.querySelector(href);if(target)target.scrollIntoView({behavior:"smooth",block:"start"});return;}e.preventDefault();var slug=href.replace(/^https?:\\/\\/[^/]+/,"").replace(/^[\\/#]+/,"").split(/[?#]/)[0];var sec=slug&&(document.getElementById(slug)||document.querySelector("[data-section='"+slug+"']"));if(sec){sec.scrollIntoView({behavior:"smooth",block:"start"});return;}var toast=document.getElementById("__tributary_nav_toast");if(!toast){toast=document.createElement("div");toast.id="__tributary_nav_toast";toast.style.cssText="position:fixed;bottom:14px;right:14px;z-index:9999;padding:8px 14px;border-radius:8px;background:#111827;color:#f9fafb;border:1px solid #374151;font:12px/1.4 sans-serif;box-shadow:0 4px 12px rgba(0,0,0,.3);";document.body.appendChild(toast);}toast.textContent="Preview link: "+href;clearTimeout(window.__tributary_toast_t);window.__tributary_toast_t=setTimeout(function(){toast.remove();},2200);},true);})();</script>`;
 
 function injectPreviewBridge(html: string): string {
   if (!html) return html;
@@ -45,6 +47,46 @@ function injectPreviewBridge(html: string): string {
     return html.replace(/<\/body>/i, `${PREVIEW_BRIDGE_SCRIPT}</body>`);
   }
   return `${html}\n${PREVIEW_BRIDGE_SCRIPT}`;
+}
+
+function slugifySiteName(html: string): string {
+  const match = html.match(/<title[^>]*>([^<]+)<\/title>/i);
+  const raw = match?.[1]?.split(/[|\-–—•]/)[0]?.trim() || "tributary-site";
+  const slug = raw
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-+|-+$/g, "");
+  return slug || "tributary-site";
+}
+
+async function downloadDeployableZip(html: string): Promise<void> {
+  const slug = slugifySiteName(html);
+  const today = new Date().toISOString().slice(0, 10);
+  const zip = new JSZip();
+
+  zip.file("index.html", html);
+  zip.file(
+    "robots.txt",
+    `User-agent: *\nAllow: /\nSitemap: https://example.com/sitemap.xml\n`,
+  );
+  zip.file(
+    "sitemap.xml",
+    `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>https://example.com/</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>weekly</changefreq>\n    <priority>1.0</priority>\n  </url>\n</urlset>\n`,
+  );
+  zip.file(
+    "README.md",
+    `# ${slug}\n\nGenerated with **Tributary AI Website Builder**.\n\n## Included Files\n- \`index.html\` — Self-contained, responsive, SEO-ready webpage\n- \`robots.txt\` — Search engine crawler rules (replace \`example.com\` with your live domain)\n- \`sitemap.xml\` — XML sitemap for Google Search Console\n\n## Quick Deploy (Free)\n1. Extract this ZIP folder.\n2. Drag and drop the folder onto **Cloudflare Pages**, **Vercel**, or **Netlify**.\n3. Update \`https://example.com\` inside \`robots.txt\` and \`sitemap.xml\` to your custom domain.\n`,
+  );
+
+  const blob = await zip.generateAsync({ type: "blob", compression: "DEFLATE" });
+  const url = URL.createObjectURL(blob);
+  const a = document.createElement("a");
+  a.href = url;
+  a.download = `${slug}-deploy-bundle.zip`;
+  document.body.appendChild(a);
+  a.click();
+  a.remove();
+  setTimeout(() => URL.revokeObjectURL(url), 10_000);
 }
 
 /** Live Preview is the default once the block has finished streaming. */
@@ -90,6 +132,7 @@ export function HtmlArtifact({ code, language, isIncomplete }: CustomRendererPro
   const [chosen, setChosen] = useState<View | null>(null);
   const [viewport, setViewport] = useState<Viewport>("desktop");
   const [isFullscreen, setIsFullscreen] = useState(false);
+  const [isZipping, setIsZipping] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
   const view = resolveView(chosen, isIncomplete);
   const previewSrcDoc = useMemo(() => injectPreviewBridge(code), [code]);
@@ -102,6 +145,16 @@ export function HtmlArtifact({ code, language, isIncomplete }: CustomRendererPro
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [isFullscreen]);
+
+  const handleZipDownload = async () => {
+    if (isZipping || !code) return;
+    setIsZipping(true);
+    try {
+      await downloadDeployableZip(code);
+    } finally {
+      setIsZipping(false);
+    }
+  };
 
   const actions = (
     <>
@@ -180,6 +233,20 @@ export function HtmlArtifact({ code, language, isIncomplete }: CustomRendererPro
             <RotateCwIcon className="size-3.5" />
           </button>
         </>
+      )}
+
+      {!isIncomplete && (
+        <button
+          type="button"
+          onClick={handleZipDownload}
+          disabled={isZipping}
+          title="Download ready-to-deploy ZIP (index.html, robots.txt, sitemap.xml)"
+          aria-label="Download ready-to-deploy ZIP bundle"
+          className="inline-flex h-6 cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
+        >
+          <FolderArchiveIcon className="size-3.5" />
+          <span className="hidden md:inline">{isZipping ? "Zipping…" : "Deploy ZIP"}</span>
+        </button>
       )}
 
       <CodeBlockDownloadButton code={code} language="html" />
