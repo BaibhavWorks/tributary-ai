@@ -21,6 +21,7 @@ export const ENDPOINTS = {
 } as const;
 
 export const APP_TITLE = "Tributary";
+export const MAX_OUTPUT_TOKENS = 8192;
 
 export interface ChatTurn {
   role: "system" | "user" | "assistant";
@@ -48,6 +49,27 @@ export function isAbort(err: unknown): boolean {
 
 function stripThinking(text: string): string {
   return text.replace(/<think>[\s\S]*?<\/think>/gi, "").trim();
+}
+
+function extractMessageText(rawContent: unknown): string {
+  if (typeof rawContent === "string") {
+    return stripThinking(rawContent);
+  }
+  if (Array.isArray(rawContent)) {
+    const joined = rawContent
+      .map((part) => {
+        if (typeof part === "string") return part;
+        if (part && typeof part === "object") {
+          const obj = part as { text?: unknown; content?: unknown };
+          if (typeof obj.text === "string") return obj.text;
+          if (typeof obj.content === "string") return obj.content;
+        }
+        return "";
+      })
+      .join("\n");
+    return stripThinking(joined);
+  }
+  return "";
 }
 
 async function postChat(
@@ -80,12 +102,12 @@ async function postChat(
     const msg = errObj?.message || text.slice(0, 200) || `HTTP ${res.status}`;
     throw new ProviderError(msg, res.status);
   }
-  const content = json?.choices?.[0]?.message?.content;
-  if (typeof content !== "string" || !stripThinking(content)) {
+  const content = extractMessageText(json?.choices?.[0]?.message?.content);
+  if (!content) {
     throw new ProviderError("The model returned an empty answer.");
   }
   return {
-    content: stripThinking(content),
+    content,
     model: typeof json?.model === "string" ? json.model : undefined,
   };
 }
@@ -99,7 +121,7 @@ export async function callGemini(
   const r = await postChat(
     ENDPOINTS.gemini,
     { Authorization: `Bearer ${key}` },
-    { model, messages },
+    { model, messages, max_tokens: MAX_OUTPUT_TOKENS },
     signal,
   );
   return { content: r.content, tags: [{ provider: "gemini", model, role: "answer" }] };
@@ -114,7 +136,7 @@ export async function callGroq(
   const r = await postChat(
     ENDPOINTS.groq,
     { Authorization: `Bearer ${key}` },
-    { model, messages },
+    { model, messages, max_tokens: MAX_OUTPUT_TOKENS },
     signal,
   );
   return { content: r.content, tags: [{ provider: "groq", model, role: "answer" }] };
@@ -122,7 +144,11 @@ export async function callGroq(
 
 /** Builds the exact OpenRouter request body: the models array drives auto-switching. */
 export function openRouterBody(messages: ChatTurn[]) {
-  return { models: [...OPENROUTER_WATERFALL], messages };
+  return {
+    models: [...OPENROUTER_WATERFALL],
+    messages,
+    max_tokens: MAX_OUTPUT_TOKENS,
+  };
 }
 
 export function openRouterHeaders(key: string): Record<string, string> {
