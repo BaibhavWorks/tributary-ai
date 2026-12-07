@@ -26,6 +26,11 @@ import {
 type View = "code" | "preview";
 type Viewport = "desktop" | "tablet" | "mobile";
 
+export interface VirtualFile {
+  path: string;
+  content: string;
+}
+
 const VIEWPORT_WIDTHS: Record<Viewport, string> = {
   desktop: "100%",
   tablet: "768px",
@@ -41,12 +46,77 @@ export const PREVIEW_SANDBOX = "allow-scripts allow-forms allow-modals allow-pop
 
 const PREVIEW_BRIDGE_SCRIPT = `<script>(function(){document.addEventListener("submit",function(e){e.preventDefault();},true);document.addEventListener("click",function(e){var link=e.target&&e.target.closest?e.target.closest("a[href]"):null;if(!link)return;var href=(link.getAttribute("href")||"").trim();if(!href||href==="#"){e.preventDefault();window.scrollTo({top:0,behavior:"smooth"});return;}if(href.startsWith("#")){e.preventDefault();var target=document.querySelector(href);if(target)target.scrollIntoView({behavior:"smooth",block:"start"});return;}e.preventDefault();var slug=href.replace(/^https?:\\/\\/[^/]+/,"").replace(/^[\\/#]+/,"").split(/[?#]/)[0];var sec=slug&&(document.getElementById(slug)||document.querySelector("[data-section='"+slug+"']"));if(sec){sec.scrollIntoView({behavior:"smooth",block:"start"});return;}var toast=document.getElementById("__tributary_nav_toast");if(!toast){toast=document.createElement("div");toast.id="__tributary_nav_toast";toast.style.cssText="position:fixed;bottom:14px;right:14px;z-index:9999;padding:8px 14px;border-radius:8px;background:#111827;color:#f9fafb;border:1px solid #374151;font:12px/1.4 sans-serif;box-shadow:0 4px 12px rgba(0,0,0,.3);";document.body.appendChild(toast);}toast.textContent="Preview link: "+href;clearTimeout(window.__tributary_toast_t);window.__tributary_toast_t=setTimeout(function(){toast.remove();},2200);},true);})();</script>`;
 
-function injectPreviewBridge(html: string): string {
-  if (!html) return html;
-  if (/<\/body>/i.test(html)) {
-    return html.replace(/<\/body>/i, `${PREVIEW_BRIDGE_SCRIPT}</body>`);
+export function parseVirtualFiles(raw: string, fallbackLang?: string): VirtualFile[] {
+  if (!raw) return [];
+  const markerRegex = /^---\s*FILE:\s*([^\r\n]+?)\s*---\s*\r?\n/gm;
+  const matches = [...raw.matchAll(markerRegex)];
+
+  if (matches.length === 0) {
+    const ext =
+      fallbackLang === "css"
+        ? "styles.css"
+        : fallbackLang === "js" || fallbackLang === "javascript"
+          ? "app.js"
+          : "index.html";
+    return [{ path: ext, content: raw.trim() }];
   }
-  return `${html}\n${PREVIEW_BRIDGE_SCRIPT}`;
+
+  const files: VirtualFile[] = [];
+  for (let i = 0; i < matches.length; i++) {
+    const current = matches[i]!;
+    const filePath = current[1]!.trim();
+    const startIdx = (current.index ?? 0) + current[0].length;
+    const endIdx = i + 1 < matches.length ? (matches[i + 1]!.index ?? raw.length) : raw.length;
+    const body = raw.slice(startIdx, endIdx).trim();
+    if (filePath && body) {
+      files.push({ path: filePath, content: body });
+    }
+  }
+  return files;
+}
+
+function buildPreviewDocument(files: VirtualFile[], fallbackRaw: string): string {
+  const htmlFile =
+    files.find((f) => f.path.toLowerCase() === "index.html") ??
+    files.find((f) => f.path.toLowerCase().endsWith(".html"));
+
+  let baseHtml = htmlFile ? htmlFile.content : fallbackRaw;
+  if (!baseHtml) return "";
+
+  const cssContent = files
+    .filter((f) => f.path.toLowerCase().endsWith(".css"))
+    .map((f) => f.content)
+    .join("\n\n");
+
+  const jsContent = files
+    .filter(
+      (f) =>
+        (f.path.toLowerCase().endsWith(".js") || f.path.toLowerCase().endsWith(".mjs")) &&
+        f.path.toLowerCase() !== "app.bundle.js",
+    )
+    .map((f) => f.content)
+    .join("\n\n");
+
+  if (cssContent) {
+    const styleBlock = `<style data-tributary-styles="true">\n${cssContent}\n</style>`;
+    if (/<\/head>/i.test(baseHtml)) {
+      baseHtml = baseHtml.replace(/<\/head>/i, `${styleBlock}\n</head>`);
+    } else {
+      baseHtml = `${styleBlock}\n${baseHtml}`;
+    }
+  }
+
+  const scriptsToInject = [
+    jsContent ? `<script data-tributary-app="true">\n${jsContent}\n</script>` : "",
+    PREVIEW_BRIDGE_SCRIPT,
+  ]
+    .filter(Boolean)
+    .join("\n");
+
+  if (/<\/body>/i.test(baseHtml)) {
+    return baseHtml.replace(/<\/body>/i, `${scriptsToInject}\n</body>`);
+  }
+  return `${baseHtml}\n${scriptsToInject}`;
 }
 
 function slugifySiteName(html: string): string {
@@ -59,30 +129,41 @@ function slugifySiteName(html: string): string {
   return slug || "tributary-site";
 }
 
-async function downloadDeployableZip(html: string): Promise<void> {
-  const slug = slugifySiteName(html);
+async function downloadDeployableZip(files: VirtualFile[], fallbackRaw: string): Promise<void> {
+  const resolvedFiles = files.length > 0 ? files : [{ path: "index.html", content: fallbackRaw }];
+  const indexHtml =
+    resolvedFiles.find((f) => f.path.toLowerCase() === "index.html")?.content ?? fallbackRaw;
+  const slug = slugifySiteName(indexHtml);
   const today = new Date().toISOString().slice(0, 10);
   const zip = new JSZip();
 
-  zip.file("index.html", html);
-  zip.file(
-    "robots.txt",
-    `User-agent: *\nAllow: /\nSitemap: https://example.com/sitemap.xml\n`,
-  );
-  zip.file(
-    "sitemap.xml",
-    `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>https://example.com/</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>weekly</changefreq>\n    <priority>1.0</priority>\n  </url>\n</urlset>\n`,
-  );
-  zip.file(
-    "README.md",
-    `# ${slug}\n\nGenerated with **Tributary AI Website Builder**.\n\n## Included Files\n- \`index.html\` — Self-contained, responsive, SEO-ready webpage\n- \`robots.txt\` — Search engine crawler rules (replace \`example.com\` with your live domain)\n- \`sitemap.xml\` — XML sitemap for Google Search Console\n\n## Quick Deploy (Free)\n1. Extract this ZIP folder.\n2. Drag and drop the folder onto **Cloudflare Pages**, **Vercel**, or **Netlify**.\n3. Update \`https://example.com\` inside \`robots.txt\` and \`sitemap.xml\` to your custom domain.\n`,
-  );
+  for (const file of resolvedFiles) {
+    zip.file(file.path, file.content);
+  }
+
+  if (!resolvedFiles.some((f) => f.path.toLowerCase() === "robots.txt")) {
+    zip.file("robots.txt", `User-agent: *\nAllow: /\nSitemap: https://example.com/sitemap.xml\n`);
+  }
+  if (!resolvedFiles.some((f) => f.path.toLowerCase() === "sitemap.xml")) {
+    zip.file(
+      "sitemap.xml",
+      `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n  <url>\n    <loc>https://example.com/</loc>\n    <lastmod>${today}</lastmod>\n    <changefreq>weekly</changefreq>\n    <priority>1.0</priority>\n  </url>\n</urlset>\n`,
+    );
+  }
+  if (!resolvedFiles.some((f) => f.path.toLowerCase() === "readme.md")) {
+    zip.file(
+      "README.md",
+      `# ${slug}\n\nGenerated with **Tributary AI Website Builder**.\n\n## Included Files\n${resolvedFiles
+        .map((f) => `- \`${f.path}\``)
+        .join("\n")}\n\n## Quick Deploy\n1. Extract this ZIP archive.\n2. Host the folder on Cloudflare Pages, Vercel, or Netlify.\n3. Replace \`https://example.com\` in \`robots.txt\` and \`sitemap.xml\` with your live domain.\n`,
+    );
+  }
 
   const blob = await zip.generateAsync({ type: "blob", compression: "DEFLATE" });
   const url = URL.createObjectURL(blob);
   const a = document.createElement("a");
   a.href = url;
-  a.download = `${slug}-deploy-bundle.zip`;
+  a.download = `${slug}-project.zip`;
   document.body.appendChild(a);
   a.click();
   a.remove();
@@ -131,11 +212,23 @@ function ToggleButton({
 export function HtmlArtifact({ code, language, isIncomplete }: CustomRendererProps) {
   const [chosen, setChosen] = useState<View | null>(null);
   const [viewport, setViewport] = useState<Viewport>("desktop");
+  const [selectedFilePath, setSelectedFilePath] = useState<string | null>(null);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isZipping, setIsZipping] = useState(false);
   const [reloadKey, setReloadKey] = useState(0);
+
   const view = resolveView(chosen, isIncomplete);
-  const previewSrcDoc = useMemo(() => injectPreviewBridge(code), [code]);
+  const files = useMemo(() => parseVirtualFiles(code, language), [code, language]);
+  const activeFile = useMemo(() => {
+    if (files.length === 0) return { path: "index.html", content: code };
+    if (selectedFilePath) {
+      const found = files.find((f) => f.path === selectedFilePath);
+      if (found) return found;
+    }
+    return files[0]!;
+  }, [files, selectedFilePath, code]);
+
+  const previewSrcDoc = useMemo(() => buildPreviewDocument(files, code), [files, code]);
 
   useEffect(() => {
     if (!isFullscreen) return;
@@ -150,7 +243,7 @@ export function HtmlArtifact({ code, language, isIncomplete }: CustomRendererPro
     if (isZipping || !code) return;
     setIsZipping(true);
     try {
-      await downloadDeployableZip(code);
+      await downloadDeployableZip(files, code);
     } finally {
       setIsZipping(false);
     }
@@ -240,8 +333,8 @@ export function HtmlArtifact({ code, language, isIncomplete }: CustomRendererPro
           type="button"
           onClick={handleZipDownload}
           disabled={isZipping}
-          title="Download ready-to-deploy ZIP (index.html, robots.txt, sitemap.xml)"
-          aria-label="Download ready-to-deploy ZIP bundle"
+          title="Download multi-file project ZIP"
+          aria-label="Download multi-file project ZIP"
           className="inline-flex h-6 cursor-pointer items-center gap-1 rounded border border-border bg-background px-2 text-xs font-medium text-foreground transition-colors hover:bg-accent disabled:opacity-50"
         >
           <FolderArchiveIcon className="size-3.5" />
@@ -249,16 +342,42 @@ export function HtmlArtifact({ code, language, isIncomplete }: CustomRendererPro
         </button>
       )}
 
-      <CodeBlockDownloadButton code={code} language="html" />
-      <CodeBlockCopyButton code={code} />
+      <CodeBlockDownloadButton code={activeFile.content} language={language} />
+      <CodeBlockCopyButton code={activeFile.content} />
     </>
   );
 
   if (view === "code") {
     return (
-      <CodeBlock code={code} language={language} isIncomplete={isIncomplete}>
-        {actions}
-      </CodeBlock>
+      <div className="space-y-2">
+        {files.length > 1 && (
+          <div className="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Generated project files">
+            {files.map((file) => {
+              const isSelected = activeFile.path === file.path;
+              return (
+                <button
+                  key={file.path}
+                  type="button"
+                  role="tab"
+                  aria-selected={isSelected}
+                  onClick={() => setSelectedFilePath(file.path)}
+                  className={cn(
+                    "rounded-md border px-2.5 py-1 font-mono text-xs transition-colors",
+                    isSelected
+                      ? "border-primary bg-primary text-primary-foreground"
+                      : "border-border bg-background text-muted-foreground hover:bg-accent hover:text-foreground",
+                  )}
+                >
+                  {file.path}
+                </button>
+              );
+            })}
+          </div>
+        )}
+        <CodeBlock code={activeFile.content} language={language} isIncomplete={isIncomplete}>
+          {actions}
+        </CodeBlock>
+      </div>
     );
   }
 
